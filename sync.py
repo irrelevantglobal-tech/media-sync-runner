@@ -276,6 +276,38 @@ def k_rendition(master_url):
     return best[1], (best[2] / 8) if best[2] else FALLBACK_BYTES_PER_SEC
 
 
+def k_manifest(vod):
+    """The 1080p media playlist of a second-source VOD. Dec 2026: the list API's "source" field is now EMPTY for every
+    VOD, so the old master-playlist route only runs if it ever comes back. Otherwise: find the VOD by its start time in
+    the site's new list, and let yt-dlp (which follows the site's changes) resolve it. The link is signed and can
+    expire, so it is fetched fresh for every piece. 1080p or nothing."""
+    if vod.get("master"):
+        return k_rendition(vod["master"])[0]
+    want = int(vod["id"].split(":", 1)[1])
+    best = None
+    for v in _k_get(f"https://web.{K_API.split('//')[1]}/api/v1/channels/{SOURCE_K_ID}/videos").get("data") or []:
+        if str((v.get("channel") or {}).get("id")) != SOURCE_K_ID or not v.get("start_time"):
+            continue
+        off = abs(datetime.fromisoformat(v["start_time"].replace("Z", "+00:00")).timestamp() - want)
+        if off <= 180 and (best is None or off < best[0]):
+            best = (off, v["id"])
+    if not best:
+        raise RuntimeError("the VOD is not in the site's list (deleted or expired)")
+    private(best[1])
+    res = subprocess.run(["yt-dlp", "-f", "1080p60/1080p", "-g", "--no-warnings",
+                          f"{K_API}/{SOURCE_K}/videos/{best[1]}"], capture_output=True, text=True, timeout=180)
+    urls = [u for u in res.stdout.split() if u.startswith("http")]
+    if res.returncode != 0 or not urls:
+        raise RuntimeError(f"yt-dlp gave no 1080p playlist: {res.stderr.strip()[-200:]}")
+    private(urls[-1])
+    return urls[-1]
+
+
+def k_is_stream_segment(url):
+    """The new playlists have an ad pre-roll spliced in front; only these segments are the stream itself."""
+    return url.startswith("https://stream.kick.com/") and "/ivs/" in url
+
+
 def k_vods():
     """Finished VODs of the second source, shaped like Twitch's (id, created_at, duration, title, url, ...)."""
     if not SOURCE_K:
@@ -407,8 +439,10 @@ def probe_rate(vod):
     """Bytes per second of the best rendition, from yt-dlp's metadata (one
     request, nothing downloaded). Falls back to a pessimistic constant."""
     if vod.get("platform") == "k":
+        if not vod.get("master"):
+            return FALLBACK_BYTES_PER_SEC   # measured on this source: ~1.05 MB/s
         try:
-            vod["playlist"], rate = k_rendition(vod["master"])
+            _, rate = k_rendition(vod["master"])
             return rate * 1.05 + 350 * 1000 / 8
         except Exception as exc:  # noqa: BLE001
             log(f"  rendition probe failed ({exc}); assuming {FALLBACK_BYTES_PER_SEC / 1e6:.1f} MB/s")
@@ -463,9 +497,7 @@ def plan_slices(duration_s, rate, free):
 def media_playlist_url(vod):
     """The media playlist of the rendition `-f best` downloads (one request, nothing downloaded)."""
     if vod.get("platform") == "k":
-        if not vod.get("playlist"):
-            vod["playlist"], _ = k_rendition(vod["master"])
-        return vod["playlist"]
+        return k_manifest(vod)
     res = subprocess.run(["yt-dlp", "-f", "best", "-g", "--no-warnings", vod["url"]],
                          capture_output=True, text=True, timeout=120)
     urls = [u for u in res.stdout.split() if u.startswith("http")]
@@ -474,9 +506,10 @@ def media_playlist_url(vod):
     return urls[0]
 
 
-def write_slice_playlist(url, start, end, out_path):
+def write_slice_playlist(url, start, end, out_path, keep=None):
     """Write a local m3u8 listing only the segments that overlap [start, end), with absolute
-    URLs. Returns the seconds it covers (what the finished file should measure), or None."""
+    URLs. Returns the seconds it covers (what the finished file should measure), or None.
+    keep(url) = False drops a segment (an ad) without counting its time."""
     res = requests.get(url, timeout=60)
     res.raise_for_status()
     base = url.split("?", 1)[0].rsplit("/", 1)[0] + "/"
@@ -488,6 +521,9 @@ def write_slice_playlist(url, start, end, out_path):
         elif line.startswith("#EXTINF:"):
             extinf = float(line[8:].split(",", 1)[0])
         elif line and not line.startswith("#") and extinf is not None:
+            if keep and not keep(line if "://" in line else base + line):
+                extinf = None
+                continue
             # Overlap, not containment: the segment straddling a cut goes in BOTH slices, so
             # neighbouring parts share a few seconds instead of losing them.
             if t + extinf > start and t < end:
@@ -520,7 +556,9 @@ def download_slice(vod, path, start, end, timeout):
     """
     m3u8 = path + ".m3u8"   # _tmp_ prefix, so wipe_temp() removes it with the rest
     try:
-        covered = write_slice_playlist(media_playlist_url(vod), start, end, m3u8)
+        covered = write_slice_playlist(
+            media_playlist_url(vod), start, end, m3u8,
+            keep=k_is_stream_segment if vod.get("platform") == "k" and not vod.get("master") else None)
     except Exception as exc:  # noqa: BLE001
         log(f"  could not build the slice playlist: {exc}")
         return False
@@ -663,9 +701,13 @@ def channel_guard(yt):
     return items[0]["contentDetails"]["relatedPlaylists"]["uploads"]
 
 
-def already_on_channel(yt, uploads_id, playlist_id, title):
+def already_on_channel(yt, uploads_id, playlist_id, title, streamed):
     """Ask YouTube first: the id of a video on this channel with exactly this title (newest 100 uploads + the archive
-    playlist), else None. Raises if YouTube cannot be read, so the caller uploads nothing rather than guessing."""
+    playlist), else None. Raises if YouTube cannot be read, so the caller uploads nothing rather than guessing.
+
+    The title alone is NOT identity: a stream restarted the same day keeps its title, and the second half was recorded
+    as archived without ever being uploaded (24 and 28 Nov 2026). upload() writes "Streamed: <start>" into every
+    description, so a same-title video carrying a different start is a different stream."""
     for pl, pages in ((uploads_id, 2), (playlist_id, 20)):
         if not pl:
             continue
@@ -675,7 +717,10 @@ def already_on_channel(yt, uploads_id, playlist_id, title):
                                         **({"pageToken": token} if token else {})).execute()
             for it in r.get("items", []):
                 sn = it.get("snippet") or {}
-                if sn.get("title") == title:
+                if (sn.get("title") or "").strip() == title.strip():   # YouTube trims a title cut at a space
+                    m = re.search(r"^Streamed: (\S+)", sn.get("description") or "", re.M)
+                    if m and m.group(1) != streamed:
+                        continue
                     vid = (sn.get("resourceId") or {}).get("videoId")
                     private(vid)
                     return vid
@@ -913,7 +958,8 @@ def main():
                     log(f"  -- part {idx}/{len(parts)}  {a / 3600:.2f}h -> {b / 3600:.2f}h")
                 # ask YouTube first: a part already on the channel is recorded, never uploaded twice
                 have_vid = already_on_channel(yt, uploads_id, playlist_id,
-                                              archive_title(v, idx if multi else None, len(parts) if multi else None))
+                                              archive_title(v, idx if multi else None, len(parts) if multi else None),
+                                              v["created_at"])
                 if have_vid:
                     log("  already on the channel; recorded, not uploaded again")
                     entry = {"id": hid(v["id"]), "day": datetime.now(timezone.utc).strftime("%Y-%m-%d"), "found": True}
